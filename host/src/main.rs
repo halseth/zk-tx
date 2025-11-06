@@ -2,7 +2,7 @@ use bitcoin::consensus::deserialize;
 use bitcoin::Transaction;
 use clap::{Parser, Subcommand};
 use hex;
-use methods::{NSEQUENCE_ELF, NSEQUENCE_ID};
+use methods::{NSEQUENCE_ELF, NSEQUENCE_ID, ADDRESS_ELF, ADDRESS_ID};
 use risc0_zkvm::{default_prover, ExecutorEnv, ProverOpts, Receipt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,6 +53,12 @@ struct NSequenceConfig {
     pub tx_hex: String,
     pub salt: String,     // Hex-encoded 32-byte salt
     pub nsequence: u32,   // nSequence value to verify
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+struct AddressConfig {
+    pub tx_hex: String,
+    pub address: String,  // Bitcoin address to verify
 }
 
 // Output structures
@@ -108,6 +114,7 @@ fn prove_command(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match proof_type {
         "nsequence" => prove_nsequence(config_path, output_path, proof_kind),
+        "address" => prove_address(config_path, output_path, proof_kind),
         _ => Err(format!("Unknown proof type: {}", proof_type).into()),
     }
 }
@@ -201,6 +208,7 @@ fn verify_command(
 
     match proof_type {
         "nsequence" => verify_nsequence(&proof_output),
+        "address" => verify_address(&proof_output),
         _ => Err(format!("Unknown proof type: {}", proof_type).into()),
     }
 }
@@ -223,6 +231,95 @@ fn verify_nsequence(proof_output: &ProofOutput) -> Result<(), Box<dyn std::error
         image_id: format!("{:?}", NSEQUENCE_ID),
         journal: serde_json::json!({
             "timelock_commitment": hex::encode(timelock_commitment)
+        }),
+    };
+
+    // Output verification result
+    println!("{}", serde_json::to_string_pretty(&verify_output)?);
+
+    Ok(())
+}
+
+fn prove_address(
+    config_path: &PathBuf,
+    output_path: &PathBuf,
+    proof_kind: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Load config
+    let config_json = fs::read_to_string(config_path)
+        .map_err(|e| format!("Failed to read config file: {}", e))?;
+    let config: AddressConfig = serde_json::from_str(&config_json)
+        .map_err(|e| format!("Failed to parse config JSON: {}", e))?;
+
+    // Parse transaction
+    let tx_bytes = hex::decode(&config.tx_hex)
+        .map_err(|e| format!("Failed to decode tx_hex: {}", e))?;
+    let tx: Transaction = deserialize(&tx_bytes)
+        .map_err(|e| format!("Failed to deserialize transaction: {}", e))?;
+
+    // Build executor environment
+    let env = ExecutorEnv::builder()
+        .write(&tx)?
+        .write(&config.address)?
+        .build()?;
+
+    // Select proof options
+    let proof_opts = match proof_kind {
+        "fast" => ProverOpts::fast(),
+        "succinct" => ProverOpts::succinct(),
+        "groth16" => ProverOpts::groth16(),
+        "composite" => ProverOpts::composite(),
+        _ => ProverOpts::default(),
+    };
+
+    println!("Generating proof (mode: {})...", proof_kind);
+
+    // Generate proof
+    let prover = default_prover();
+    let prove_info = prover.prove_with_opts(env, ADDRESS_ELF, &proof_opts)
+        .map_err(|e| format!("Prover error: {:?}", e))?;
+    let receipt = prove_info.receipt;
+
+    // Decode journal
+    let address: String = receipt.journal.decode()?;
+
+    // Create output
+    let proof_output = ProofOutput {
+        proof_type: "address".to_string(),
+        receipt_hex: hex::encode(bincode::serialize(&receipt)?),
+        journal: serde_json::json!({
+            "address": address
+        }),
+    };
+
+    // Write output
+    fs::write(output_path, serde_json::to_string_pretty(&proof_output)?)?;
+
+    println!("✓ Proof generated successfully");
+    println!("  Output: {}", output_path.display());
+    println!("  Address: {}", address);
+
+    Ok(())
+}
+
+fn verify_address(proof_output: &ProofOutput) -> Result<(), Box<dyn std::error::Error>> {
+    // Decode receipt
+    let receipt_bytes = hex::decode(&proof_output.receipt_hex)?;
+    let receipt: Receipt = bincode::deserialize(&receipt_bytes)?;
+
+    // Verify the proof
+    receipt.verify(ADDRESS_ID)?;
+
+    // Decode journal
+    let address: String = receipt.journal.decode()?;
+
+    // Create verification output
+    let verify_output = VerifyOutput {
+        verified: true,
+        proof_type: "address".to_string(),
+        image_id: format!("{:?}", ADDRESS_ID),
+        journal: serde_json::json!({
+            "address": address
         }),
     };
 
