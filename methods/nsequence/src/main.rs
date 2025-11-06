@@ -13,7 +13,10 @@ fn main() {
 
     // Verify the input's nSequence matches the committed value
     let input_nsequence = tx.input[0].sequence.to_consensus_u32();
-    assert_eq!(input_nsequence, nsequence, "Input nSequence does not match committed value");
+    assert_eq!(
+        input_nsequence, nsequence,
+        "Input nSequence does not match committed value"
+    );
 
     // Compute timelock commitment: SHA256(salt || nSequence)
     let mut hasher = Sha256::new();
