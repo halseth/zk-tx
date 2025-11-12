@@ -1,5 +1,5 @@
 use bitcoin::consensus::deserialize;
-use bitcoin::Transaction;
+use bitcoin::{Transaction, TxOut, ScriptBuf, Amount};
 use clap::{Parser, Subcommand};
 use hex;
 use methods::{NSEQUENCE_ELF, NSEQUENCE_ID, ADDRESS_ELF, ADDRESS_ID};
@@ -51,8 +51,11 @@ enum Commands {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 struct NSequenceConfig {
     pub tx_hex: String,
-    pub salt: String,     // Hex-encoded 32-byte salt
-    pub nsequence: u32,   // nSequence value to verify
+    pub nsequence_salt: String,        // Hex-encoded 32-byte salt for timelock commitment
+    pub nsequence: u32,                // nSequence value to verify
+    pub message_salt: String,          // Hex-encoded 32-byte salt for message commitment
+    pub prevout_amounts: Vec<u64>,     // Amount in satoshis for each input's prevout
+    pub prevout_scripts: Vec<String>,  // Hex-encoded scriptPubKey for each input's prevout
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -204,37 +207,77 @@ fn prove_nsequence(
     // Parse transaction
     let tx = parse_transaction(&config.tx_hex)?;
 
-    // Parse and validate salt
-    let salt_bytes = hex::decode(&config.salt)?;
-    if salt_bytes.len() != 32 {
-        return Err("Salt must be 32 bytes".into());
+    // Parse and validate nsequence_salt
+    let nsequence_salt_bytes = hex::decode(&config.nsequence_salt)?;
+    if nsequence_salt_bytes.len() != 32 {
+        return Err("nSequence salt must be 32 bytes".into());
     }
-    let salt: [u8; 32] = salt_bytes.try_into().unwrap();
+    let nsequence_salt: [u8; 32] = nsequence_salt_bytes.try_into().unwrap();
+
+    // Parse and validate message_salt
+    let message_salt_bytes = hex::decode(&config.message_salt)?;
+    if message_salt_bytes.len() != 32 {
+        return Err("Message salt must be 32 bytes".into());
+    }
+    let message_salt: [u8; 32] = message_salt_bytes.try_into().unwrap();
+
+    // Build prevouts (TxOut for each input)
+    if config.prevout_amounts.len() != config.prevout_scripts.len() {
+        return Err("prevout_amounts and prevout_scripts must have the same length".into());
+    }
+    if config.prevout_amounts.len() != tx.input.len() {
+        return Err("Number of prevouts must match number of transaction inputs".into());
+    }
+
+    let prevouts: Vec<TxOut> = config.prevout_amounts
+        .iter()
+        .zip(config.prevout_scripts.iter())
+        .map(|(amount, script_hex)| {
+            let script_bytes = hex::decode(script_hex)
+                .map_err(|e| format!("Failed to decode script hex: {}", e))?;
+            let script_pubkey = ScriptBuf::from_bytes(script_bytes);
+            Ok(TxOut {
+                value: Amount::from_sat(*amount),
+                script_pubkey,
+            })
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
 
     // Build executor environment
     let env = ExecutorEnv::builder()
         .write(&tx)?
-        .write(&salt)?
+        .write(&nsequence_salt)?
         .write(&config.nsequence)?
+        .write(&message_salt)?
+        .write(&prevouts)?
         .build()?;
 
     // Generate proof
     let receipt = generate_proof(env, NSEQUENCE_ELF, proof_kind)?;
 
-    // Decode journal
-    let timelock_commitment: [u8; 32] = receipt.journal.decode()?;
+    // Decode journal - both commitments are in a single struct
+    #[derive(Deserialize)]
+    struct Commitments {
+        timelock_commitment: [u8; 32],
+        message_commitment: [u8; 32],
+    }
+    let commitments: Commitments = receipt.journal.decode()?;
+    let timelock_commitment = commitments.timelock_commitment;
+    let message_commitment = commitments.message_commitment;
 
     // Create and write output
     let proof_output = ProofOutput {
         proof_type: "nsequence".to_string(),
         receipt_hex: hex::encode(bincode::serialize(&receipt)?),
         journal: serde_json::json!({
-            "timelock_commitment": hex::encode(timelock_commitment)
+            "timelock_commitment": hex::encode(timelock_commitment),
+            "message_commitment": hex::encode(message_commitment)
         }),
     };
 
     write_proof_output(output_path, &proof_output)?;
     println!("  Timelock commitment: {}", hex::encode(timelock_commitment));
+    println!("  Message commitment: {}", hex::encode(message_commitment));
 
     Ok(())
 }
@@ -267,8 +310,15 @@ fn verify_nsequence(proof_output: &ProofOutput) -> Result<(), Box<dyn std::error
     // Verify the proof
     let receipt = verify_receipt(proof_output, NSEQUENCE_ID)?;
 
-    // Decode journal
-    let timelock_commitment: [u8; 32] = receipt.journal.decode()?;
+    // Decode journal - both commitments are in a single struct
+    #[derive(Deserialize)]
+    struct Commitments {
+        timelock_commitment: [u8; 32],
+        message_commitment: [u8; 32],
+    }
+    let commitments: Commitments = receipt.journal.decode()?;
+    let timelock_commitment = commitments.timelock_commitment;
+    let message_commitment = commitments.message_commitment;
 
     // Create and output verification result
     let verify_output = VerifyOutput {
@@ -276,7 +326,8 @@ fn verify_nsequence(proof_output: &ProofOutput) -> Result<(), Box<dyn std::error
         proof_type: "nsequence".to_string(),
         image_id: format!("{:?}", NSEQUENCE_ID),
         journal: serde_json::json!({
-            "timelock_commitment": hex::encode(timelock_commitment)
+            "timelock_commitment": hex::encode(timelock_commitment),
+            "message_commitment": hex::encode(message_commitment)
         }),
     };
 
